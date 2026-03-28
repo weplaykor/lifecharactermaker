@@ -2,6 +2,8 @@
 
 A static browser app for exploring how childhood roots, later training, and missing foundations shape a real-life career skill tree.
 
+Let's build this together. Ideas, issues, and pull requests are welcome.
+
 ## Run
 
 1. `npm run dev`
