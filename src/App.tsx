@@ -1,13 +1,28 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   AGE_BANDS,
+  AGE_GAIN_MODEL,
   AGE_MULTIPLIERS,
   ARCHETYPE_META,
   AXIS_META,
   CATEGORIES,
-  MAP_BASE_RADIUS,
-  MAP_CENTER,
-  MAP_RING_GAP,
+  getAgeBandGridBounds,
+  MAP_CENTER_X,
+  MAP_CENTER_Y,
+  MAP_CELL_HEIGHT,
+  MAP_CELL_WIDTH,
+  MAP_GRID_TOTAL_COLS,
+  MAP_GRID_TOTAL_ROWS,
+  MAP_AGE_GAP_ROWS,
+  MAP_AGE_ROW_SPAN,
+  MAP_HEADER_COLS,
+  MAP_HEADER_ROWS,
+  MAP_MAX_ZOOM,
+  MAP_MIN_ZOOM,
+  MAP_SECTOR_COL_SPAN,
+  MAP_SECTOR_GAP_COLS,
+  MAP_WORLD_HEIGHT,
+  MAP_WORLD_WIDTH,
   MAP_SECTORS,
   NODE_DATA,
   PRESETS,
@@ -23,6 +38,8 @@ import {
   getActiveProfile,
   getArchetypeScores,
   getAxisValues,
+  getAgeStage,
+  getAgeGainBreakdown,
   getAvailableNodes,
   getBlockedNodes,
   getCategoryMix,
@@ -31,14 +48,22 @@ import {
   getEffectiveMultiplier,
   getForcedAcquiredAgeBand,
   getForcedPenalty,
+  getFutureRouteForecasts,
   getFoundationSuggestions,
+  getExcelColumnLabel,
   getMapButtonStyle,
+  getMapBand,
+  getMapClusterId,
   getMapDisplayState,
-  getMapNodePosition,
+  getMapLayout,
   getMapNodeStatus,
+  getMapNodeTier,
+  getMapSector,
+  getSectorGridBounds,
   getMeters,
   getMissingPrereqs,
   getNormalAcquiredAgeBand,
+  getNodeUnlockImpact,
   getPresetCamera,
   getSelectedDetails,
   getSkillLevels,
@@ -63,6 +88,132 @@ import {
   type Profile,
   type SelectedNode,
 } from "./lib/game";
+
+const SECTOR_DIRECTION_LABELS: Record<(typeof MAP_SECTORS)[number]["key"], string> = {
+  activity: "12 o'clock",
+  school: "1 o'clock",
+  training: "2 o'clock",
+  events: "3 o'clock",
+  career: "4 o'clock",
+  social: "5 o'clock",
+  home: "6 o'clock",
+  identity: "7 o'clock",
+  health: "8 o'clock",
+  money: "9 o'clock",
+  values: "10 o'clock",
+  digital: "11 o'clock",
+};
+
+const SECTOR_FULL_LABELS: Record<(typeof MAP_SECTORS)[number]["key"], string> = {
+  activity: "Activity & Hobby",
+  school: "School & Degrees",
+  training: "Paid Training & Credentials",
+  events: "Recognition & Turning Points",
+  career: "Work & Career",
+  social: "Social, Community & Relationships",
+  home: "Family & Home",
+  identity: "Creative & Personal Identity",
+  health: "Body, Health & Lifestyle",
+  money: "Money, Resources & Survival",
+  values: "Values, Belief & Worldview",
+  digital: "Digital Life & Public Presence",
+};
+
+function hashUnit(input: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return ((hash >>> 0) % 100000) / 100000;
+}
+
+function getConstellationPath(from: { x: number; y: number }, to: { x: number; y: number }) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+
+  if (distance < 42 || Math.abs(dx) < 24 || Math.abs(dy) < 24) {
+    return `M ${from.x} ${from.y} L ${to.x} ${to.y}`;
+  }
+
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    const elbowX = from.x + dx * 0.5;
+    return `M ${from.x} ${from.y} L ${elbowX} ${from.y} L ${elbowX} ${to.y} L ${to.x} ${to.y}`;
+  }
+
+  const elbowY = from.y + dy * 0.5;
+  return `M ${from.x} ${from.y} L ${from.x} ${elbowY} L ${to.x} ${elbowY} L ${to.x} ${to.y}`;
+}
+
+function getStarField(count = 84) {
+  return Array.from({ length: count }, (_, index) => {
+    const x = 60 + hashUnit(`star:${index}:x`) * (MAP_WORLD_WIDTH - 120);
+    const y = 60 + hashUnit(`star:${index}:y`) * (MAP_WORLD_HEIGHT - 120);
+    const radius = 0.6 + hashUnit(`star:${index}:r`) * 1.8;
+    const glow = 0.12 + hashUnit(`star:${index}:o`) * 0.24;
+    return { x, y, radius, glow };
+  });
+}
+
+function getMapRenderFrame(containerWidth: number, containerHeight: number) {
+  const safeWidth = Math.max(1, containerWidth);
+  const safeHeight = Math.max(1, containerHeight);
+  const worldRatio = MAP_WORLD_WIDTH / MAP_WORLD_HEIGHT;
+  const containerRatio = safeWidth / safeHeight;
+
+  if (containerRatio > worldRatio) {
+    const height = safeHeight;
+    const width = height * worldRatio;
+    return {
+      left: (safeWidth - width) / 2,
+      top: 0,
+      width,
+      height,
+    };
+  }
+
+  const width = safeWidth;
+  const height = width / worldRatio;
+  return {
+    left: 0,
+    top: (safeHeight - height) / 2,
+    width,
+    height,
+  };
+}
+
+function getNodeEmoji(node: NodeDefinition) {
+  const haystack = `${node.id} ${node.label} ${node.pathFamily || ""} ${node.pathBranch || ""} ${node.pathLane || ""}`.toLowerCase();
+
+  if (/(parent|mom|dad|home|household|sibling|family)/.test(haystack)) return "🏠";
+  if (/(move|abroad|migration|travel)/.test(haystack)) return "🧳";
+  if (/(saving|budget|finance|financial|money)/.test(haystack)) return "💰";
+  if (/(reading|book|writing|humanities|essay|library)/.test(haystack)) return "📚";
+  if (/(school|degree|major|graduate|college|university|kindergarten)/.test(haystack)) return "🎓";
+  if (/(academy|bootcamp|prep|credential|certificate|license)/.test(haystack)) return "🎯";
+  if (/(award|prize|medal|win|scholarship)/.test(haystack)) return "🏆";
+  if (/(robot|coding|software|frontend|developer|computer|digital build|open-source|data|analysis|stem)/.test(haystack)) return "💻";
+  if (/(music|rhythm|dance|performance|theater|stage|choir|ballet)/.test(haystack)) return "🎭";
+  if (/(photo|image|design|art|creative|draw|portfolio)/.test(haystack)) return "🎨";
+  if (/(ball|football|soccer|sports|swim|martial|outdoor|motion|strength|training|athlet)/.test(haystack)) return "⚽";
+  if (/(wheel|cycling|skating|bike)/.test(haystack)) return "🚲";
+  if (/(sleep|recovery|rest)/.test(haystack)) return "😴";
+  if (/(speech|debate|presentation|public speaking|language)/.test(haystack)) return "🎤";
+  if (/(volunteer|service|mentor|teaching|tutoring|coach)/.test(haystack)) return "🤝";
+  if (/(lead|leadership|council|founder|manager|captain)/.test(haystack)) return "👑";
+  if (/(online|fandom|guild|gaming|channel|creator|content|media)/.test(haystack)) return "🎮";
+  if (/(faith|philosophy|meaning|belief|worldview)/.test(haystack)) return "🧭";
+  if (/(job|career|work|intern|freelance|operator|product|service designer|educator)/.test(haystack)) return "💼";
+  if (/(maker|tools|craft|repair|build|blocks)/.test(haystack)) return "🛠️";
+
+  if (node.category === "Family") return "🏠";
+  if (node.category === "Scholar" || node.category === "Major" || node.category === "Graduate School") return "🎓";
+  if (node.category === "Academy") return "🎯";
+  if (node.category === "Award") return "🏆";
+  if (node.category === "Job Skill") return "💼";
+  return "✨";
+}
 
 function BarCard({ label, value, max = 100, meta = "", stress = false }: { label: string; value: number; max?: number; meta?: string; stress?: boolean }) {
   const width = clamp((value / max) * 100, 0, 100);
@@ -184,6 +335,9 @@ function RadialMap({
   camera,
   onCameraChange,
   onInspectNode,
+  onQuickApply,
+  onQuickRemove,
+  onClearInspect,
 }: {
   profile: Profile;
   selectedSet: Set<string>;
@@ -191,9 +345,14 @@ function RadialMap({
   camera: MapCamera;
   onCameraChange: (camera: MapCamera) => void;
   onInspectNode: (nodeId: string) => void;
+  onQuickApply: (nodeId: string) => void;
+  onQuickRemove: (nodeId: string) => void;
+  onClearInspect: () => void;
 }) {
   const displayState = useMemo(() => getMapDisplayState(camera), [camera]);
   const [isDragging, setIsDragging] = useState(false);
+  const [mapSize, setMapSize] = useState({ width: 1, height: 1 });
+  const mapRef = useRef<HTMLDivElement | null>(null);
   const interactionRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -208,71 +367,160 @@ function RadialMap({
     dragged: false,
     startClientX: 0,
     startClientY: 0,
-    startCx: MAP_CENTER,
-    startCy: MAP_CENTER,
+    startCx: MAP_CENTER_X,
+    startCy: MAP_CENTER_Y,
   });
 
+  const layoutById = useMemo(() => getMapLayout(NODE_DATA), []);
   const visibleNodes = useMemo(
-    () => NODE_DATA.filter((node) => shouldShowMapNode(node, displayState, selectedSet, inspectedNodeId)),
-    [displayState, inspectedNodeId, selectedSet]
-  );
-
-  const layoutById = useMemo(
-    () => Object.fromEntries(NODE_DATA.map((node) => [node.id, getMapNodePosition(node)])),
-    []
+    () => NODE_DATA.filter((node) => shouldShowMapNode(node, displayState, selectedSet, inspectedNodeId, layoutById[node.id], camera)),
+    [camera, displayState, inspectedNodeId, layoutById, selectedSet]
   );
 
   const visibleSet = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
-  const outerRadius = MAP_BASE_RADIUS + (AGE_BANDS.length - 1) * MAP_RING_GAP + 48;
+  const inspectedNode = inspectedNodeId ? nodeMap[inspectedNodeId] || null : null;
+  const inspectedLayout = inspectedNode ? layoutById[inspectedNode.id] : null;
   const view = getViewBoxFromCamera(camera);
+  const renderFrame = useMemo(() => getMapRenderFrame(mapSize.width, mapSize.height), [mapSize.height, mapSize.width]);
+  const starField = useMemo(() => getStarField(), []);
+  const gridColumns = useMemo(
+    () =>
+      Array.from({ length: MAP_GRID_TOTAL_COLS - MAP_HEADER_COLS }, (_, index) => ({
+        col: MAP_HEADER_COLS + index,
+        x: (MAP_HEADER_COLS + index) * MAP_CELL_WIDTH,
+        label: getExcelColumnLabel(index),
+      })),
+    []
+  );
+  const gridRows = useMemo(
+    () =>
+      Array.from({ length: MAP_GRID_TOTAL_ROWS - MAP_HEADER_ROWS }, (_, index) => ({
+        row: MAP_HEADER_ROWS + index,
+        y: (MAP_HEADER_ROWS + index) * MAP_CELL_HEIGHT,
+        label: `${index + 1}`,
+      })),
+    []
+  );
+
+  useEffect(() => {
+    const element = mapRef.current;
+    if (!element) return;
+
+    const updateSize = () => {
+      setMapSize({
+        width: element.clientWidth || 1,
+        height: element.clientHeight || 1,
+      });
+    };
+
+    updateSize();
+
+    const observer = new ResizeObserver(() => updateSize());
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const element = mapRef.current;
+    if (!element) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      const px = clamp((event.clientX - rect.left - renderFrame.left) / renderFrame.width, 0, 1);
+      const py = clamp((event.clientY - rect.top - renderFrame.top) / renderFrame.height, 0, 1);
+      const worldX = view.x + view.width * px;
+      const worldY = view.y + view.height * py;
+      const zoomFactor = Math.exp(-event.deltaY * 0.0015);
+      const nextZoom = clamp(camera.zoom * zoomFactor, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
+      const nextViewWidth = MAP_WORLD_WIDTH / nextZoom;
+      const nextViewHeight = MAP_WORLD_HEIGHT / nextZoom;
+      const nextCamera = clampMapCamera({
+        cx: worldX + (0.5 - px) * nextViewWidth,
+        cy: worldY + (0.5 - py) * nextViewHeight,
+        zoom: nextZoom,
+      });
+      onCameraChange(nextCamera);
+    };
+
+    element.addEventListener("wheel", handleWheel, { passive: false });
+    return () => element.removeEventListener("wheel", handleWheel);
+  }, [camera, onCameraChange, renderFrame.height, renderFrame.left, renderFrame.top, renderFrame.width, view.height, view.width, view.x, view.y]);
 
   return (
-    <div
-      className="radial-map-wrap"
-      onWheel={(event) => {
-        event.preventDefault();
-        const rect = event.currentTarget.getBoundingClientRect();
-        const px = clamp((event.clientX - rect.left) / rect.width, 0, 1);
-        const py = clamp((event.clientY - rect.top) / rect.height, 0, 1);
-        const worldX = view.x + view.width * px;
-        const worldY = view.y + view.height * py;
-        const zoomFactor = Math.exp(-event.deltaY * 0.0015);
-        const nextZoom = clamp(camera.zoom * zoomFactor, 0.85, 3.4);
-        const nextViewWidth = 1200 / nextZoom;
-        const nextCamera = clampMapCamera({
-          cx: worldX + (0.5 - px) * nextViewWidth,
-          cy: worldY + (0.5 - py) * nextViewWidth,
-          zoom: nextZoom,
-        });
-        onCameraChange(nextCamera);
-      }}
-    >
-      <svg className="radial-map-svg" viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`} role="img" aria-label="Life world map">
-        <circle className="map-origin-glow" cx={MAP_CENTER} cy={MAP_CENTER} r={96} />
+    <div ref={mapRef} className="radial-map-wrap">
+      <svg className="radial-map-svg" viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Life world map">
+        <rect className="map-space-backdrop" x={0} y={0} width={MAP_WORLD_WIDTH} height={MAP_WORLD_HEIGHT} rx={48} ry={48} />
+        {starField.map((star, index) => (
+          <circle key={`star-${index}`} className="map-star" cx={star.x} cy={star.y} r={star.radius} style={{ opacity: star.glow }} />
+        ))}
         {AGE_BANDS.map((age, index) => {
-          const radius = MAP_BASE_RADIUS + index * MAP_RING_GAP;
+          const band = getAgeBandGridBounds(age);
           const focused = index >= displayState.visibleWindow.start && index <= displayState.visibleWindow.end;
           return (
             <g key={age}>
-              <circle className={`map-ring ${focused ? "is-focus" : ""}`} cx={MAP_CENTER} cy={MAP_CENTER} r={radius} />
-              {displayState.mode === "overview" || focused ? (
-                <text className={`map-ring-label ${focused ? "is-focus" : ""}`} x={MAP_CENTER} y={MAP_CENTER - radius + 12}>
-                  {age}
-                </text>
-              ) : null}
+              <rect
+                className={`map-age-block ${focused ? "is-focus" : ""}`}
+                x={MAP_HEADER_COLS * MAP_CELL_WIDTH}
+                y={band.y}
+                width={MAP_WORLD_WIDTH - MAP_HEADER_COLS * MAP_CELL_WIDTH}
+                height={band.height}
+                rx={10}
+                ry={10}
+              />
+              <text className={`map-age-block-label ${focused ? "is-focus" : ""}`} x={MAP_CELL_WIDTH * 0.9} y={band.midY + 4}>
+                {age}
+              </text>
             </g>
           );
         })}
         {MAP_SECTORS.map((sector) => {
-          const angle = (sector.angle * Math.PI) / 180;
-          const x = MAP_CENTER + Math.cos(angle) * (outerRadius + 34);
-          const y = MAP_CENTER + Math.sin(angle) * (outerRadius + 34);
+          const bounds = getSectorGridBounds(sector.key);
           return (
-            <text key={sector.key} className="map-sector-label" x={x} y={y}>
-              {sector.label}
-            </text>
+            <g key={sector.key}>
+              <rect
+                className={`map-sector-block is-sector-${sector.key}`}
+                x={bounds.x}
+                y={MAP_HEADER_ROWS * MAP_CELL_HEIGHT}
+                width={bounds.width}
+                height={MAP_WORLD_HEIGHT - MAP_HEADER_ROWS * MAP_CELL_HEIGHT}
+                rx={12}
+                ry={12}
+              />
+              <text className={`map-sector-header is-sector-${sector.key}`} x={bounds.midX} y={MAP_CELL_HEIGHT * 1.15}>
+                {sector.label}
+              </text>
+            </g>
           );
         })}
+        {gridColumns.map((column, index) => (
+          <g key={`col-${column.col}`}>
+            <line
+              className={`map-grid-line ${index % (MAP_SECTOR_COL_SPAN + MAP_SECTOR_GAP_COLS) === 0 ? "is-major" : ""}`}
+              x1={column.x}
+              y1={MAP_HEADER_ROWS * MAP_CELL_HEIGHT}
+              x2={column.x}
+              y2={MAP_WORLD_HEIGHT}
+            />
+            <text className="map-grid-col-label" x={column.x + MAP_CELL_WIDTH / 2} y={MAP_CELL_HEIGHT * 0.78}>
+              {column.label}
+            </text>
+          </g>
+        ))}
+        {gridRows.map((row, index) => (
+          <g key={`row-${row.row}`}>
+            <line
+              className={`map-grid-line ${index % (MAP_AGE_ROW_SPAN + MAP_AGE_GAP_ROWS) === 0 ? "is-major" : ""}`}
+              x1={MAP_HEADER_COLS * MAP_CELL_WIDTH}
+              y1={row.y}
+              x2={MAP_WORLD_WIDTH}
+              y2={row.y}
+            />
+            <text className="map-grid-row-label" x={MAP_CELL_WIDTH * 1.18} y={row.y + MAP_CELL_HEIGHT * 0.6}>
+              {row.label}
+            </text>
+          </g>
+        ))}
         {NODE_DATA.flatMap((node) => {
           if (!visibleSet.has(node.id) || !node.prereqs?.length) return [];
           return node.prereqs
@@ -282,29 +530,29 @@ function RadialMap({
               const to = layoutById[node.id];
               const active = selectedSet.has(prereqId) && selectedSet.has(node.id);
               const inspected = inspectedNodeId === node.id || inspectedNodeId === prereqId;
+              const path = getConstellationPath(from, to);
               return (
-                <line
+                <path
                   key={`${prereqId}-${node.id}`}
-                  className={`map-line ${active ? "is-active" : inspected ? "is-inspected" : ""}`}
-                  x1={from.x}
-                  y1={from.y}
-                  x2={to.x}
-                  y2={to.y}
+                  className={`map-link ${active ? "is-active" : inspected ? "is-inspected" : ""} is-sector-${to.sector.key}`}
+                  d={path}
                 />
               );
             });
         })}
-        <circle className="map-origin-core" cx={MAP_CENTER} cy={MAP_CENTER} r={56} />
-        <text className="map-origin-label" x={MAP_CENTER} y={MAP_CENTER - 4}>
-          ORIGIN
-        </text>
-        <text className="map-origin-sub" x={MAP_CENTER} y={MAP_CENTER + 18}>
-          Family Core
+        <text className="map-origin-grid-label" x={MAP_CELL_WIDTH * 0.68} y={MAP_CELL_HEIGHT * 1.18}>
+          GRID
         </text>
       </svg>
 
       <div
         className={`map-pan-surface ${isDragging ? "is-dragging" : ""}`}
+        style={{
+          left: `${renderFrame.left}px`,
+          top: `${renderFrame.top}px`,
+          width: `${renderFrame.width}px`,
+          height: `${renderFrame.height}px`,
+        }}
         onPointerDown={(event) => {
           const currentTarget = event.currentTarget;
           currentTarget.setPointerCapture(event.pointerId);
@@ -328,9 +576,10 @@ function RadialMap({
             interaction.dragged = true;
             setIsDragging(true);
           }
-          const unitsPerPixel = view.width / rect.width;
-          const dx = (event.clientX - interaction.startClientX) * unitsPerPixel;
-          const dy = (event.clientY - interaction.startClientY) * unitsPerPixel;
+          const unitsPerPixelX = view.width / rect.width;
+          const unitsPerPixelY = view.height / rect.height;
+          const dx = (event.clientX - interaction.startClientX) * unitsPerPixelX;
+          const dy = (event.clientY - interaction.startClientY) * unitsPerPixelY;
           onCameraChange(
             clampMapCamera({
               cx: interaction.startCx - dx,
@@ -360,7 +609,9 @@ function RadialMap({
         const layout = layoutById[node.id];
         const meta = profile.selectedEntries[node.id];
         const status = getMapNodeStatus(node, meta, selectedSet, inspectedNodeId);
-        const labelVisible = shouldShowMapLabel(node, displayState, selectedSet, inspectedNodeId);
+        const labelVisible = shouldShowMapLabel(node, displayState, selectedSet, inspectedNodeId, layout, camera);
+        const tier = getMapNodeTier(node);
+        const emoji = getNodeEmoji(node);
         return (
           <button
             key={node.id}
@@ -370,18 +621,55 @@ function RadialMap({
               status.selected ? "is-selected" : status.unlocked ? "is-open" : "is-locked",
               status.forced ? "is-forced" : "",
               status.inspected ? "is-inspected" : "",
+              `is-tier-${tier}`,
+              `is-sector-${layout.sector.key}`,
               labelVisible ? "" : "is-compact",
             ]
               .filter(Boolean)
               .join(" ")}
-            style={getMapButtonStyle(layout.x, layout.y, camera)}
+            style={getMapButtonStyle(layout.x, layout.y, camera, renderFrame)}
             onClick={() => onInspectNode(node.id)}
           >
-            <span className="map-node-dot" />
+            <span className="map-node-emoji" aria-hidden="true">{emoji}</span>
             {labelVisible ? <span className="map-node-text">{truncateNodeTitle(node.label)}</span> : null}
           </button>
         );
       })}
+
+      {inspectedNode && inspectedLayout ? (
+        <div className="map-node-quick-actions" style={getMapButtonStyle(inspectedLayout.x, inspectedLayout.y, camera, renderFrame)}>
+          {profile.selectedEntries[inspectedNode.id] ? (
+            <button
+              type="button"
+              className="map-node-quick-button is-remove"
+              onClick={() => onQuickRemove(inspectedNode.id)}
+              aria-label="Remove node"
+              title="Remove node"
+            >
+              -
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`map-node-quick-button is-apply is-sector-${inspectedLayout.sector.key}`}
+              onClick={() => onQuickApply(inspectedNode.id)}
+              aria-label={prereqsMet(inspectedNode, selectedSet) ? "Apply node" : "Force unlock node"}
+              title={prereqsMet(inspectedNode, selectedSet) ? "Apply node" : "Force unlock node"}
+            >
+              ✓
+            </button>
+          )}
+          <button
+            type="button"
+            className="map-node-quick-button is-cancel"
+            onClick={onClearInspect}
+            aria-label="Cancel selection"
+            title="Cancel selection"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -408,13 +696,26 @@ function NodeInspector({
   const unlocked = selected || prereqsMet(inspectedNode, selectedSet);
   const missing = getMissingPrereqs(inspectedNode, selectedSet);
   const forcedPreview = getForcedPenalty(inspectedNode, missing, getForcedAcquiredAgeBand(profile, inspectedNode));
+  const ageStage = getAgeStage(inspectedNode.ageBand);
+  const lifeArea = getMapSector(inspectedNode);
+  const unlockImpact = getNodeUnlockImpact(selectedSet, inspectedNode.id).slice(0, 5);
+  const selectedMultiplier = selectedMeta
+    ? (AGE_MULTIPLIERS[selectedMeta.acquiredAgeBand as keyof typeof AGE_MULTIPLIERS] || 1) * selectedMeta.penalty
+    : null;
+  const normalAgeBand = getNormalAcquiredAgeBand(profile, inspectedNode);
+  const normalMultiplier = AGE_MULTIPLIERS[normalAgeBand as keyof typeof AGE_MULTIPLIERS] || 1;
+  const forcedAgeBand = getForcedAcquiredAgeBand(profile, inspectedNode);
+  const forcedMultiplier = (AGE_MULTIPLIERS[forcedAgeBand as keyof typeof AGE_MULTIPLIERS] || 1) * forcedPreview;
+  const previewAgeBand = selected ? selectedMeta?.acquiredAgeBand || inspectedNode.ageBand : unlocked ? normalAgeBand : forcedAgeBand;
+  const previewBreakdown = getAgeGainBreakdown(previewAgeBand);
+  const emoji = getNodeEmoji(inspectedNode);
 
   return (
     <div className="inspector-card">
       <div className="inspector-top">
         <div>
           <div className="panel-kicker">Node Detail</div>
-          <h3 className="inspector-title">{inspectedNode.label}</h3>
+          <h3 className="inspector-title"><span className="inspector-node-emoji" aria-hidden="true">{emoji}</span>{inspectedNode.label}</h3>
         </div>
         <div className="chip-row">
           <span className={`chip ${selected ? (selectedMeta?.forced ? "is-forced" : "is-accent") : unlocked ? "" : "is-catchup"}`}>
@@ -424,7 +725,10 @@ function NodeInspector({
       </div>
       <div className="chip-row" style={{ marginTop: 12 }}>
         <span className="chip">{inspectedNode.ageBand}</span>
+        <span className={`chip is-stage is-${ageStage.key}`}>{ageStage.label}</span>
         <span className="chip">{inspectedNode.category}</span>
+        <span className={`chip is-life-area is-sector-${lifeArea.key}`}>Clock Area: {SECTOR_FULL_LABELS[lifeArea.key]}</span>
+        <span className="chip">System: {inspectedNode.category}</span>
         {(inspectedNode.archetypes || []).map((tag) => (
           <span key={tag} className="chip is-accent">
             {tag}
@@ -434,6 +738,24 @@ function NodeInspector({
       <p className="panel-copy" style={{ marginTop: 14 }}>
         {inspectedNode.description}
       </p>
+      <div className="stage-callout">
+        <div className="field-label">Age Rule</div>
+        <div className="stage-callout-head">
+          <strong>{ageStage.scope}</strong>
+          <span>{ageStage.label}</span>
+        </div>
+        <div className="panel-copy">{ageStage.rule}</div>
+      </div>
+      {inspectedNode.pathFamily || inspectedNode.pathBranch || inspectedNode.pathLane ? (
+        <div className="inspector-section">
+          <div className="field-label">Path Hierarchy</div>
+          <div className="effect-row">
+            {inspectedNode.pathFamily ? <span className="effect-pill">Family: {inspectedNode.pathFamily}</span> : null}
+            {inspectedNode.pathBranch ? <span className="effect-pill">Branch: {inspectedNode.pathBranch}</span> : null}
+            {inspectedNode.pathLane ? <span className="effect-pill">Lane: {inspectedNode.pathLane}</span> : null}
+          </div>
+        </div>
+      ) : null}
       <div className="inspector-section">
         <div className="field-label">Stat Effects</div>
         <div className="effect-row">
@@ -456,11 +778,51 @@ function NodeInspector({
           </div>
         )}
       </div>
+      <div className="inspector-section">
+        <div className="field-label">Timing Effect</div>
+        <div className="unlock-grid inspector-grid">
+          <div className="unlock-card">
+            <div className="unlock-label">Native age</div>
+            <div className="unlock-value">{inspectedNode.ageBand}</div>
+          </div>
+          <div className="unlock-card">
+            <div className="unlock-label">{selected ? "Applied at" : unlocked ? "Apply as" : "Forced as"}</div>
+            <div className="unlock-value">{selected ? selectedMeta?.acquiredAgeBand : unlocked ? normalAgeBand : forcedAgeBand}</div>
+          </div>
+          <div className="unlock-card">
+            <div className="unlock-label">Effective gain</div>
+            <div className="unlock-value">x{(selected ? selectedMultiplier : unlocked ? normalMultiplier : forcedMultiplier)?.toFixed(2)}</div>
+          </div>
+        </div>
+        <div className="formula-box">
+          <div className="field-label">Growth Math</div>
+          <div className="formula-line">
+            Base {previewBreakdown.adultFloor.toFixed(2)} + plasticity {previewBreakdown.plasticity.toFixed(2)} + compounding {previewBreakdown.compounding.toFixed(2)}
+          </div>
+          <div className="panel-copy">This band uses age {previewBreakdown.representativeAge} as its center. Earlier life gets more plasticity and more years for habits and identity gains to compound.</div>
+        </div>
+      </div>
       {selected && selectedMeta?.forced ? (
         <div className="missing-box is-forced">Forced unlock penalty active: -{Math.round((1 - selectedMeta.penalty) * 100)}% permanent gain.</div>
       ) : !selected && !unlocked ? (
         <div className="missing-box">Force unlock is possible. Current penalty preview: -{Math.round((1 - forcedPreview) * 100)}%.</div>
       ) : null}
+      <div className="inspector-section">
+        <div className="field-label">Route Impact</div>
+        {unlockImpact.length ? (
+          <div className="effect-row">
+            {unlockImpact.map((node) => (
+              <span key={node.id} className="effect-pill">
+                Opens {truncateNodeTitle(node.label)}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div className="chip-row">
+            <span className="chip">No immediate route jump from this node alone.</span>
+          </div>
+        )}
+      </div>
       <div className="inspector-actions">
         {selected ? (
           <button type="button" className="danger-button" onClick={() => onRemove(inspectedNode.id)}>
@@ -499,8 +861,19 @@ export default function App() {
   const topSkills = useMemo(() => getTopEntries(SKILL_META, skills, 5), [skills]);
   const categoryMix = useMemo(() => getCategoryMix(selectedNodes), [selectedNodes]);
   const foundations = useMemo(() => getFoundationSuggestions(blockedNodes, selectedSet), [blockedNodes, selectedSet]);
+  const forecasts = useMemo(() => getFutureRouteForecasts(selectedSet, archetypeScores), [archetypeScores, selectedSet]);
   const saveSummaries = useMemo(() => state.profiles.map((item) => buildProfileSummary(item)), [state.profiles]);
   const mapDisplay = useMemo(() => getMapDisplayState(state.mapCamera), [state.mapCamera]);
+  const focusStage = mapDisplay.focusAgeBand ? getAgeStage(mapDisplay.focusAgeBand) : null;
+  const ageGainRows = useMemo(
+    () =>
+      AGE_BANDS.map((ageBand) => ({
+        ageBand,
+        multiplier: AGE_MULTIPLIERS[ageBand as keyof typeof AGE_MULTIPLIERS],
+        breakdown: getAgeGainBreakdown(ageBand),
+      })),
+    []
+  );
   const inspectedNode = state.inspectedNodeId ? nodeMap[state.inspectedNodeId] || null : null;
   const totalPower =
     Object.values(stats).reduce((sum, value) => sum + value, 0) + Object.values(skills).reduce((sum, value) => sum + value, 0);
@@ -587,6 +960,7 @@ export default function App() {
         draft.selectedEntries = next;
         return draft;
       });
+      setState((current) => ({ ...current, inspectedNodeId: null }));
       return;
     }
 
@@ -608,7 +982,7 @@ export default function App() {
       };
       return draft;
     });
-    setState((current) => ({ ...current, pendingUnlock: null }));
+    setState((current) => ({ ...current, pendingUnlock: null, inspectedNodeId: null }));
   }
 
   return (
@@ -705,6 +1079,28 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+              </div>
+              <div className="age-model-stack">
+                <div className="field-label">Growth model</div>
+                <div className="formula-box">
+                  <div className="formula-line">
+                    Gain = {AGE_GAIN_MODEL.adultFloor.toFixed(2)} + {AGE_GAIN_MODEL.plasticityMax.toFixed(2)} * e^(-age/{AGE_GAIN_MODEL.plasticityDecayYears}) + {AGE_GAIN_MODEL.compoundingMax.toFixed(2)} / (1 + e^((age-{AGE_GAIN_MODEL.compoundingMidpointAge})/{AGE_GAIN_MODEL.compoundingSteepness}))
+                  </div>
+                  <div className="panel-copy">
+                    Adult learning always keeps a base gain. Childhood and adolescence get extra reward from higher plasticity and more years for practice, habit, and identity effects to compound.
+                  </div>
+                </div>
+                <div className="age-model-grid">
+                  {ageGainRows.map((row) => (
+                    <div key={row.ageBand} className="age-model-card">
+                      <div className="age-model-top">
+                        <strong>{row.ageBand}</strong>
+                        <span>x{row.multiplier.toFixed(2)}</span>
+                      </div>
+                      <div className="age-model-meta">Age {row.breakdown.representativeAge}</div>
+                    </div>
+                  ))}
+                </div>
               </div>
               <div className="preset-grid">
                 {(Object.keys(PRESETS) as Array<keyof typeof PRESETS>).map((preset) => (
@@ -863,7 +1259,40 @@ export default function App() {
               </div>
             </div>
             <div className="panel-body">
-              <p className="panel-copy">Radius means age. The center is origin, outer rings are later life. Click a node title to inspect it. The node is only applied from the detail panel.</p>
+              <p className="panel-copy">Radius means age. Angle follows the node&apos;s source domain, not its stat meaning. An Activity & Hobby node can still raise social, health, confidence, or relationship-related stats while staying in the Activity sector. Click a node title to inspect it, then apply it from the detail panel.</p>
+              <div className="sector-legend">
+                {MAP_SECTORS.map((sector) => (
+                  <div key={sector.key} className={`sector-legend-item is-sector-${sector.key}`}>
+                    <span className="sector-swatch" />
+                    <div className="sector-legend-copy">
+                      <span className="sector-legend-direction">{SECTOR_DIRECTION_LABELS[sector.key]}</span>
+                      <strong>{SECTOR_FULL_LABELS[sector.key]}</strong>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="age-system-grid">
+                <div className="age-system-card">
+                  <span className="chip is-stage is-foundation">1-15</span>
+                  <strong>Broad Foundations</strong>
+                  <p>All 12 life areas should mostly record big families and general roots here.</p>
+                </div>
+                <div className="age-system-card">
+                  <span className="chip is-stage is-branch">16-24</span>
+                  <strong>Branch Choice</strong>
+                  <p>Broad roots split into specific branches, but several can still coexist at once.</p>
+                </div>
+                <div className="age-system-card">
+                  <span className="chip is-stage is-lane">25-39</span>
+                  <strong>Committed Lanes</strong>
+                  <p>Named lanes start dominating because time and energy compress options.</p>
+                </div>
+                <div className="age-system-card">
+                  <span className="chip is-stage is-stabilize">40+</span>
+                  <strong>Stabilize, Return, Teach</strong>
+                  <p>Patterns get stable, but comeback, maintenance, and mentoring routes still matter.</p>
+                </div>
+              </div>
               <div className="map-toolbar">
                 <div className="focus-chip-row">
                   <button type="button" className={`focus-chip ${mapDisplay.mode === "overview" ? "is-active" : ""}`} onClick={() => setState((current) => ({ ...current, mapCamera: getPresetCamera(null) }))}>
@@ -877,6 +1306,7 @@ export default function App() {
                 </div>
                 <div className="chip-row">
                   <span className="chip is-accent">Current focus: {mapDisplay.focusAgeBand || "overview"}</span>
+                  {focusStage ? <span className={`chip is-stage is-${focusStage.key}`}>{focusStage.label}</span> : null}
                   <span className="chip">
                     Zoom-based window: {mapDisplay.mode === "overview" ? "all ages" : `${AGE_BANDS[mapDisplay.visibleWindow.start]} to ${AGE_BANDS[mapDisplay.visibleWindow.end]}`}
                   </span>
@@ -891,6 +1321,9 @@ export default function App() {
                     camera={state.mapCamera}
                     onCameraChange={(camera) => setState((current) => ({ ...current, mapCamera: camera }))}
                     onInspectNode={inspectNode}
+                    onQuickApply={applyNode}
+                    onQuickRemove={removeNode}
+                    onClearInspect={() => setState((current) => ({ ...current, inspectedNodeId: null }))}
                   />
                 </div>
                 <NodeInspector inspectedNode={inspectedNode} profile={profile} selectedSet={selectedSet} onApply={applyNode} onRemove={removeNode} />
@@ -910,13 +1343,13 @@ export default function App() {
                 {availableNodes.length ? (
                   <div className="route-list">
                     {availableNodes.slice(0, 8).map((node) => (
-                      <div key={node.id} className="route-card is-open">
+                      <button key={node.id} type="button" className="route-card route-card-button is-open" onClick={() => inspectNode(node.id)}>
                         <h4>{node.label}</h4>
                         <div className="route-meta">
-                          {node.ageBand} / {node.category}
+                          {node.ageBand} / {SECTOR_FULL_LABELS[getMapSector(node).key]} / {node.category}
                         </div>
                         <div className="route-copy">{node.description}</div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 ) : (
@@ -936,18 +1369,54 @@ export default function App() {
                 {foundations.length ? (
                   <div className="foundation-list">
                     {foundations.map((item) => (
-                      <div key={item.node.id} className="foundation-card">
+                      <button key={item.node.id} type="button" className="foundation-card foundation-card-button" onClick={() => inspectNode(item.node.id)}>
                         <h4>{item.node.label}</h4>
                         <div className="route-meta">
-                          {item.node.ageBand} / {item.node.category}
+                          {item.node.ageBand} / {SECTOR_FULL_LABELS[getMapSector(item.node).key]} / {item.node.category}
                         </div>
                         <div className="foundation-copy">{item.node.description}</div>
                         <div className="foundation-unlocks">Unlocks {item.count} blocked routes. Examples: {item.unlocks.join(", ")}</div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 ) : (
                   <div className="empty-state">No major bottleneck roots detected in this profile.</div>
+                )}
+              </div>
+            </article>
+
+            <article className="panel panel-teal">
+              <div className="panel-header">
+                <div className="panel-title-wrap">
+                  <p className="panel-kicker">Forecast</p>
+                  <h2 className="panel-title">Likely Futures</h2>
+                </div>
+              </div>
+              <div className="panel-body">
+                {forecasts.length ? (
+                  <div className="route-list">
+                    {forecasts.map((forecast) => (
+                      <button key={forecast.node.id} type="button" className="route-card route-card-button forecast-card" onClick={() => inspectNode(forecast.node.id)}>
+                        <div className="forecast-top">
+                          <h4>{forecast.node.label}</h4>
+                          <span className="status-badge is-accent">{forecast.readiness}%</span>
+                        </div>
+                        <div className="route-meta">
+                          {forecast.node.ageBand} / {SECTOR_FULL_LABELS[getMapSector(forecast.node).key]} / {forecast.status}
+                        </div>
+                        <div className="route-copy">{forecast.node.description}</div>
+                        {forecast.missingIds.length ? (
+                          <div className="foundation-unlocks">
+                            Missing: {forecast.missingIds.map((id) => nodeMap[id]?.label).filter(Boolean).join(", ")}
+                          </div>
+                        ) : (
+                          <div className="foundation-unlocks">This route is directly open right now.</div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="empty-state">Pick more roots to generate future-route forecasts.</div>
                 )}
               </div>
             </article>
